@@ -22,6 +22,9 @@ pub const StqExperts = struct {
     gpa: std.mem.Allocator,
     pack_dir: []const u8,
     box: *Box,
+    /// Pool de buffers alineados a página reutilizables para `loadLayerExpertsSubset`
+    /// (uno por tensor del subconjunto). Crece si un subconjunto mayor lo exige.
+    pool: *inkling2_experts.SubsetPool,
 
     /// El estado mutable de la carga: una capa en RAM cada vez.
     pub const Box = struct {
@@ -38,13 +41,18 @@ pub const StqExperts = struct {
         const box = try gpa.create(Box);
         errdefer gpa.destroy(box);
         box.* = .{};
-        self.* = .{ .gpa = gpa, .pack_dir = pack, .box = box };
+        const pool = try gpa.create(inkling2_experts.SubsetPool);
+        errdefer gpa.destroy(pool);
+        pool.* = .{};
+        self.* = .{ .gpa = gpa, .pack_dir = pack, .box = box, .pool = pool };
         return self;
     }
 
     pub fn deinit(self: *StqExperts) void {
         if (self.box.cur) |*rb| rb.deinit();
         if (self.box.cur_experts) |e| self.gpa.free(e);
+        self.pool.deinit();
+        self.gpa.destroy(self.pool);
         self.gpa.destroy(self.box);
         self.gpa.destroy(self);
     }
@@ -77,7 +85,7 @@ pub const StqExperts = struct {
         self.box.cur = null;
         const copy = try self.gpa.dupe(u32, experts);
         errdefer self.gpa.free(copy);
-        const rb = try inkling2_experts.loadLayerExpertsSubset(self.gpa, s, self.pack_dir, ul, copy);
+        const rb = try inkling2_experts.loadLayerExpertsSubset(self.gpa, s, self.pack_dir, ul, copy, self.pool);
         // Solo al terminar se descarta el estado anterior: si la carga falla, `box` queda como estaba.
         if (self.box.cur_experts) |old| self.gpa.free(old);
         self.box.cur = rb;

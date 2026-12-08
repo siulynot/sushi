@@ -86,15 +86,66 @@ pub fn loadLayerExperts(gpa: std.mem.Allocator, s: mlx.mlx_stream, pack_dir: []c
     return owned_weights.raggedOwned(s, &.{bank}, .pair_major, null);
 }
 
+fn noopDtor(_: ?*anyopaque) callconv(.c) void {}
+
+/// Un buffer reutilizable alineado a página: crece (munmap + mmap más grande) cuando un
+/// subconjunto mayor lo exige.
+const PoolBuf = struct {
+    ptr: ?[*]align(std.heap.page_size_min) u8 = null,
+    len: usize = 0,
+};
+
+/// Pool de los 9 buffers del subconjunto (uno por tensor), reutilizados entre tokens por
+/// `loadLayerExpertsSubset`. El invariante de vida: el buffer solo se reescribe cuando el wrap
+/// anterior ya fue copiado a la región propia del `Ragged` (`raggedOwned` lo hace antes de
+/// retornar), y `moeStq` evalúa la salida de cada capa y libera el `Ragged` previo antes de
+/// pedir otro subconjunto.
+pub const SubsetPool = struct {
+    bufs: [9]PoolBuf = @splat(.{}),
+
+    pub fn deinit(self: *SubsetPool) void {
+        for (&self.bufs) |*b| {
+            if (b.ptr) |p| {
+                _ = std.c.munmap(p, b.len);
+                b.* = .{};
+            }
+        }
+    }
+
+    /// El buffer del tensor `i` con al menos `need` bytes; crece geométricamente si no alcanza.
+    pub fn ensure(self: *SubsetPool, i: usize, need: usize) ![*]align(std.heap.page_size_min) u8 {
+        std.debug.assert(i < self.bufs.len);
+        const b = &self.bufs[i];
+        const old = b.len;
+        if (b.ptr) |p| {
+            if (old >= need) return p;
+            _ = std.c.munmap(p, old);
+            b.ptr = null;
+        }
+        const page: usize = std.heap.pageSize();
+        var want = std.mem.alignForward(usize, @max(need, 1), page);
+        if (old != 0 and old <= std.math.maxInt(usize) / 2)
+            want = @max(want, std.mem.alignForward(usize, old * 2, page));
+        const mapped = std.c.mmap(null, want, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        if (mapped == std.c.MAP_FAILED) return error.OutOfMemory;
+        b.ptr = @ptrCast(@alignCast(mapped));
+        b.len = want;
+        return b.ptr.?;
+    }
+};
+
 /// Como `loadLayerExperts` pero lee SOLO las filas de los expertos pedidos (eje 0 de cada uno de los
-/// 9 tensores) con `pread` por experto. El `Ragged` devuelto tiene `experts.len` expertos, en el
-/// orden dado. `experts` debe ser único; el llamador lo garantiza.
+/// 9 tensores) con `pread` por experto DIRECTO a los buffers reutilizables de `pool`, y los envuelve
+/// como arrays MLX sin copia (`mlx_array_new_data_managed` con dtor vacío: el buffer es del pool).
+/// El `Ragged` devuelto tiene `experts.len` expertos, en el orden dado. `experts` debe ser único; el
+/// llamador lo garantiza.
 pub fn loadLayerExpertsSubset(
     gpa: std.mem.Allocator,
     s: mlx.mlx_stream,
     pack_dir: []const u8,
     layer: u32,
     experts: []const u32,
+    pool: *SubsetPool,
 ) !exl3.Ragged {
     if (experts.len == 0) return error.Inkling2ExpertMissing;
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -144,16 +195,25 @@ pub fn loadLayerExpertsSubset(
             const n_all: usize = @intCast(entry.shape[0]);
             if (n_all == 0) return error.Inkling2ExpertMissing;
             const stride = entry.nbytes / n_all;
-            const S = c_int;
-            const nshape = try aa.alloc(S, entry.shape.len);
-            @memcpy(nshape, entry.shape);
-            nshape[0] = @intCast(@as(usize, experts.len));
-            loaded[pi * 3 + li] = try safetensors.makeArrayFilled(gpa, entry.dtype, nshape, stride * experts.len, s, Gather{
+            const need = std.math.mul(usize, @as(usize, @intCast(stride)), experts.len) catch return error.OutOfMemory;
+            const buf = try pool.ensure(pi * 3 + li, need);
+            try (Gather{
                 .fd = fd,
                 .base = hdr.data_start + entry.offset,
                 .stride = stride,
                 .list = experts,
-            }, Gather.fill);
+            }).fill(buf[0..need]);
+            const S = c_int;
+            const nshape = try aa.alloc(S, entry.shape.len);
+            @memcpy(nshape, entry.shape);
+            nshape[0] = @intCast(@as(usize, experts.len));
+            loaded[pi * 3 + li] = try mlx.made(mlx.mlx_array_new_data_managed(
+                buf,
+                nshape.ptr,
+                @intCast(nshape.len),
+                entry.dtype,
+                noopDtor,
+            ));
         }
     }
     const bank: exl3.Bank = .{
@@ -491,6 +551,97 @@ fn subsetPackDir() ?[]const u8 {
     return null;
 }
 
+/// SOLO TESTS: el camino viejo del subconjunto (un `makeArrayFilled` por tensor, asignación
+/// nueva + llenado), como referencia para comparar contra el camino nuevo del pool reutilizable.
+fn loadLayerExpertsSubsetOld(
+    gpa: std.mem.Allocator,
+    s: mlx.mlx_stream,
+    pack_dir: []const u8,
+    layer: u32,
+    experts: []const u32,
+) !exl3.Ragged {
+    if (experts.len == 0) return error.Inkling2ExpertMissing;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const path_z = try std.fmt.allocPrintSentinel(aa, "{s}/layer-{d}.experts.stq.safetensors", .{ pack_dir, layer }, 0);
+    const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.FileNotFound;
+    defer _ = std.c.close(fd);
+    const hdr = try safetensors.readHeaderFd(aa, fd);
+    try checkMeta(&hdr, "codebook", "pair1", error.Inkling2ExpertCodebook);
+    try checkMeta(&hdr, "window", "16", error.Inkling2ExpertWindow);
+    try checkMeta(&hdr, "k", "2", error.Inkling2ExpertRate);
+    try checkMeta(&hdr, "tile_order", "pair_major", error.Inkling2ExpertTileOrder);
+
+    const Gather = struct {
+        fd: std.c.fd_t,
+        base: u64,
+        stride: u64,
+        list: []const u32,
+        fn fill(ctx: @This(), dst: []u8) anyerror!void {
+            for (ctx.list, 0..) |e, i| {
+                const n: usize = @intCast(ctx.stride);
+                const row = dst[i * n ..][0..n];
+                const src = ctx.base + @as(u64, e) * ctx.stride;
+                var done: usize = 0;
+                while (done < n) {
+                    const off: std.c.off_t = @intCast(src + done);
+                    const r = std.c.pread(ctx.fd, row[done..].ptr, n - done, off);
+                    if (r <= 0) return error.SafetensorsCorrupt;
+                    done += @intCast(r);
+                }
+            }
+        }
+    };
+    var loaded: [9]Arr = @splat(.{});
+    defer for (loaded) |a| if (a.ctx != null) {
+        _ = mlx.mlx_array_free(a);
+    };
+    for ([_][]const u8{ "gate", "up", "down" }, 0..) |proj, pi| {
+        for ([_][]const u8{ "trellis_pm", "suh", "svh" }, 0..) |leaf, li| {
+            const name = try std.fmt.allocPrint(aa, "model.llm.layers.{d}.mlp.experts.{s}_proj.weight.{s}", .{ layer, proj, leaf });
+            const entry = hdr.find(name) orelse return error.Inkling2ExpertMissing;
+            const n_all: usize = @intCast(entry.shape[0]);
+            if (n_all == 0) return error.Inkling2ExpertMissing;
+            const stride = entry.nbytes / n_all;
+            const S = c_int;
+            const nshape = try aa.alloc(S, entry.shape.len);
+            @memcpy(nshape, entry.shape);
+            nshape[0] = @intCast(@as(usize, experts.len));
+            loaded[pi * 3 + li] = try safetensors.makeArrayFilled(gpa, entry.dtype, nshape, stride * experts.len, s, Gather{
+                .fd = fd,
+                .base = hdr.data_start + entry.offset,
+                .stride = stride,
+                .list = experts,
+            }, Gather.fill);
+        }
+    }
+    const bank: exl3.Bank = .{
+        .gate = .{ .trellis = loaded[0], .suh = loaded[1], .svh = loaded[2] },
+        .up = .{ .trellis = loaded[3], .suh = loaded[4], .svh = loaded[5] },
+        .down = .{ .trellis = loaded[6], .suh = loaded[7], .svh = loaded[8] },
+    };
+    return owned_weights.raggedOwned(s, &.{bank}, .pair_major, null);
+}
+
+/// Compara los 10 arrays de storage (dtype, tamaño y bytes) de dos `Ragged`.
+fn expectSameStorage(a: *const exl3.Ragged, b: *const exl3.Ragged) !void {
+    const sa = a.storage();
+    const sb = b.storage();
+    for (sa, sb) |x, y| {
+        try std.testing.expect(mlx.mlx_array_dtype(x) == mlx.mlx_array_dtype(y));
+        const nx = mlx.mlx_array_size(x) * mlx.mlx_array_itemsize(x);
+        const ny = mlx.mlx_array_size(y) * mlx.mlx_array_itemsize(y);
+        try std.testing.expectEqual(nx, ny);
+        try mlx.check(mlx.mlx_array_eval(x));
+        try mlx.check(mlx.mlx_array_eval(y));
+        const px = (mlx.mlx_array_data_uint8(x) orelse return error.Unreadable)[0..nx];
+        const py = (mlx.mlx_array_data_uint8(y) orelse return error.Unreadable)[0..ny];
+        try std.testing.expectEqualSlices(u8, px, py);
+    }
+}
+
 /// `routed` con el subconjunto (picks remapeados a índices locales) == `routed` con la capa entera
 /// (mismos picks): son los mismos bytes, la diferencia máxima debe ser < 1e-5.
 fn runSubsetParity(rows: usize, label: []const u8) !void {
@@ -548,7 +699,9 @@ fn runSubsetParity(rows: usize, label: []const u8) !void {
     defer gpa.free(picks_loc);
     for (picks, picks_loc) |p, *dst| dst.* = local[p];
 
-    var sub = try loadLayerExpertsSubset(gpa, s, dir, 0, uniq[0..n_uniq]);
+    var pool = SubsetPool{};
+    defer pool.deinit();
+    var sub = try loadLayerExpertsSubset(gpa, s, dir, 0, uniq[0..n_uniq], &pool);
     defer sub.deinit();
     try std.testing.expectEqual(n_uniq, sub.experts);
     for (sub.storage()) |a| try mlx.check(mlx.mlx_array_eval(a));
@@ -583,6 +736,41 @@ test "inkling2_experts: layer 0 subset (T=2) == full layer" {
 
 test "inkling2_experts: layer 0 subset (T=40) == full layer" {
     try runSubsetParity(40, "prefill");
+}
+
+// Dos llamadas seguidas con subconjuntos DISTINTOS sobre el MISMO pool (el segundo más grande,
+// para forzar el crecimiento): ambas deben coincidir byte a byte con el camino viejo. Detecta
+// reuso indebido del buffer (datos del segundo subconjunto pisando el primero).
+test "inkling2_experts: subset pool reuse across distinct subsets == old path" {
+    const dir = subsetPackDir() orelse return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var rb = try loadLayerExperts(gpa, s, dir, 0);
+    defer rb.deinit();
+    const n_e: usize = rb.experts;
+    try std.testing.expect(n_e >= 4);
+
+    const set1 = [_]u32{ 0, 1 };
+    const set2 = [_]u32{ @intCast(n_e - 4), @intCast(n_e - 3), @intCast(n_e - 2), @intCast(n_e - 1) };
+
+    var pool = SubsetPool{};
+    defer pool.deinit();
+
+    var sub1 = try loadLayerExpertsSubset(gpa, s, dir, 0, &set1, &pool);
+    defer sub1.deinit();
+    var sub2 = try loadLayerExpertsSubset(gpa, s, dir, 0, &set2, &pool);
+    defer sub2.deinit();
+    try std.testing.expectEqual(@as(u32, 2), sub1.experts);
+    try std.testing.expectEqual(@as(u32, 4), sub2.experts);
+
+    var old1 = try loadLayerExpertsSubsetOld(gpa, s, dir, 0, &set1);
+    defer old1.deinit();
+    var old2 = try loadLayerExpertsSubsetOld(gpa, s, dir, 0, &set2);
+    defer old2.deinit();
+
+    try expectSameStorage(&sub1, &old1);
+    try expectSameStorage(&sub2, &old2);
 }
 
 fn decodeWeightPairMajor(
