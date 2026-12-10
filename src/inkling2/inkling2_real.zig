@@ -329,6 +329,53 @@ fn quantKld(a: std.mem.Allocator, s: mlx.mlx_stream, rcfg: ref_model.Config, gw:
     std.debug.print("inkling2 qkld: {d} posiciones, KL media {d:.5} nats, top-1 igual {d:.2}%\n", .{ ids.len, klv, agv * 100 });
 }
 
+/// `SUSHI_INKLING2_PACK_KLD=<pack dir>`: the prompt through the served expert pack and through another one, each from
+/// a fresh state; prints the mean KL(served || other) per position and the top-1 agreement.
+fn packKld(a: std.mem.Allocator, s: mlx.mlx_stream, rcfg: ref_model.Config, gw: GpuWeights, ex0: *StqExperts, ex1: *StqExperts, ids: []const u32) !void {
+    var lg: [2]Arr = undefined;
+    for ([_]*StqExperts{ ex0, ex1 }, 0..) |ex, i| {
+        var st = try forward_ops.GpuState.initState(a, rcfg);
+        defer st.deinit(a);
+        var o = Ops{ .s = s };
+        defer o.deinit();
+        var off: usize = 0;
+        var parts: [64]Arr = undefined;
+        var np: usize = 0;
+        while (off < ids.len) : (np += 1) {
+            const end = @min(ids.len, off + 256);
+            const l = try forward_ops.step(&o, a, rcfg, gw, &st, ids[off..end], .{ .stq = ex });
+            try mlx.check(mlx.mlx_array_eval(l));
+            parts[np] = try o.own(l);
+            off = end;
+        }
+        lg[i] = try Ops.share(if (np == 1) parts[0] else try o.concat(parts[0..np], 0));
+        try mlx.check(mlx.mlx_array_eval(lg[i]));
+    }
+    defer for (lg) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    try printKl(s, rcfg, lg, ids.len, "pack");
+}
+
+fn printKl(s: mlx.mlx_stream, rcfg: ref_model.Config, lg: [2]Arr, n: usize, tag: []const u8) !void {
+    var o = Ops{ .s = s };
+    defer o.deinit();
+    const vocab: c_int = @intCast(rcfg.unpadded_vocab);
+    const p_log = try logSoftmax(&o, try o.slice(lg[0], 1, 0, vocab));
+    const q_log = try logSoftmax(&o, try o.slice(lg[1], 1, 0, vocab));
+    const kl = try o.reduce(try o.reduce(try o.binary(.mul, try o.unary(.exp, p_log), try o.binary(.sub, p_log, q_log)), 1, false, false), 0, true, false);
+    const am0 = try o.slot();
+    try mlx.check(mlx.mlx_argmax_axis(am0, p_log, 1, false, s));
+    const am1 = try o.slot();
+    try mlx.check(mlx.mlx_argmax_axis(am1, q_log, 1, false, s));
+    const agree = try o.reduce(try o.cast(try o.binary(.le, try o.binary(.max, try o.binary(.sub, am0.*, am1.*), try o.binary(.sub, am1.*, am0.*)), try o.scalar(0, .uint32)), .float32), 0, true, false);
+    try mlx.check(mlx.mlx_array_eval(kl));
+    try mlx.check(mlx.mlx_array_eval(agree));
+    const klv = (mlx.mlx_array_data_float32(kl) orelse return error.HostRead)[0];
+    const agv = (mlx.mlx_array_data_float32(agree) orelse return error.HostRead)[0];
+    std.debug.print("inkling2 {s}kld: {d} posiciones, KL media {d:.5} nats, top-1 igual {d:.2}%\n", .{ tag, n, klv, agv * 100 });
+}
+
 fn logSoftmax(o: *Ops, x: Arr) !Arr {
     const lse = try o.slot();
     try mlx.check(mlx.mlx_logsumexp_axis(lse, x, 1, true, o.s));
@@ -646,6 +693,12 @@ pub fn generate(
     defer experts.deinit();
     if (std.c.getenv("SUSHI_INKLING2_QKLD") != null) {
         try quantKld(a, s, rcfg, gw, experts, ids);
+        return a.dupe(u8, "");
+    }
+    if (std.c.getenv("SUSHI_INKLING2_PACK_KLD")) |other| {
+        const other_experts = try StqExperts.init(a, std.mem.span(other));
+        defer other_experts.deinit();
+        try packKld(a, s, rcfg, gw, experts, other_experts, ids);
         return a.dupe(u8, "");
     }
     if (std.c.getenv("SUSHI_INKLING2_MTP") != null)
