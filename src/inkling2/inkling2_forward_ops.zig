@@ -238,19 +238,565 @@ fn optLayer(list: []const ?Arr, l: usize) ?Arr {
     return if (l < list.len) list[l] else null;
 }
 
-/// RMSNorm con pre_weight opcional (`y = x * pre` si `pre != null`) y gamma.
-fn rmsPre(o: *Ops, x: Arr, gamma: Arr, pre: ?Arr, eps: f32) !Arr {
-    const y = if (pre) |p| try o.binary(.mul, x, p) else x;
-    return o.rms(y, gamma, eps);
+/// `prim.depthAttend` con la cadena entera compilada en decode (un closure por forma de entrada).
+fn depthAttendC(o: *Ops, compile: bool, srcs: []const Arr, addend: ?Arr, query: Arr, normalize: bool, hidden: c_int) !Arr {
+    if (compile) {
+        if (DecodeCompile.getDepth(srcs.len, addend != null, normalize, hidden)) |cl| {
+            var inputs: [16]Arr = undefined;
+            @memcpy(inputs[0..srcs.len], srcs);
+            var n: usize = srcs.len;
+            if (addend) |a| {
+                inputs[n] = a;
+                n += 1;
+            }
+            inputs[n] = query;
+            return DecodeCompile.apply1(o, cl, inputs[0 .. n + 1]);
+        }
+    }
+    return prim.depthAttend(o, srcs, addend, query, normalize);
 }
 
-/// Mezcla un mensaje del `LoopMessageBank` en un flujo destino (idéntico a `ref_model.mixMessage`):
+/// Interruptor `SUSHI_INKLING2_COMPILE=0` para desactivar la compilación de tramos en decode (T=1).
+fn compileEnabled() bool {
+    const val = std.c.getenv("SUSHI_INKLING2_COMPILE") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(val), "0");
+}
+
+const DecodeCompile = struct {
+    const RmsPreEntry = struct {
+        eps: f32 = 0,
+        eps_bits: u32 = 0,
+        closure: ?mlx.mlx_closure = null,
+        used: bool = false,
+    };
+
+    const RmsEntry = struct {
+        eps: f32 = 0,
+        eps_bits: u32 = 0,
+        closure: ?mlx.mlx_closure = null,
+        used: bool = false,
+    };
+
+    const PrepEntry = struct {
+        threshold: f32 = 0,
+        threshold_bits: u32 = 0,
+        eps: f32 = 0,
+        eps_bits: u32 = 0,
+        kvh: c_int = 0,
+        hd: c_int = 0,
+        closure: ?mlx.mlx_closure = null,
+        used: bool = false,
+    };
+
+    const LogitEntry = struct {
+        c: f32 = 0,
+        c_bits: u32 = 0,
+        unpadded_vocab: usize = 0,
+        vocab: usize = 0,
+        closure: ?mlx.mlx_closure = null,
+        used: bool = false,
+    };
+
+    const MixRmsEntry = struct {
+        eps: f32 = 0,
+        eps_bits: u32 = 0,
+        has_pre: bool = false,
+        m: usize = 0,
+        closure: ?mlx.mlx_closure = null,
+        used: bool = false,
+    };
+
+    const KvqrEntry = struct {
+        n_streams: usize = 0,
+        kvhd: c_int = 0,
+        qdim: c_int = 0,
+        rdim: c_int = 0,
+        heads: c_int = 0,
+        closure: ?mlx.mlx_closure = null,
+        used: bool = false,
+    };
+
+    const DepthEntry = struct {
+        n_src: usize = 0,
+        has_addend: bool = false,
+        normalize: bool = false,
+        hidden: c_int = 0,
+        closure: ?mlx.mlx_closure = null,
+        used: bool = false,
+    };
+
+    var lock_state: std.atomic.Value(u8) = .init(0);
+    var rms_pre_entries: [8]RmsPreEntry = .{ .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{} };
+    var rms_entries: [8]RmsEntry = .{ .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{} };
+    var prep_entries: [8]PrepEntry = .{ .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{} };
+    var mix_rms_entries: [16]MixRmsEntry = .{ .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{} };
+    var logit_entries: [8]LogitEntry = .{ .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{} };
+    var kvqr_entries: [16]KvqrEntry = .{ .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{} };
+    var depth_entries: [64]DepthEntry = .{ .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{}, .{} };
+    var add3_ready: bool = false;
+    var add3_closure: ?mlx.mlx_closure = null;
+
+    fn lock() void {
+        while (lock_state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+    }
+
+    fn unlock() void {
+        lock_state.store(0, .release);
+    }
+
+    fn unpackInput(o: *Ops, input: mlx.mlx_vector_array, idx: usize) !Arr {
+        var a = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(a);
+        try mlx.check(mlx.mlx_vector_array_get(&a, input, idx));
+        return o.own(a);
+    }
+
+    fn packOutput1(res: *mlx.mlx_vector_array, out: Arr) void {
+        const outs = [_]Arr{out};
+        res.* = mlx.mlx_vector_array_new_data(&outs, outs.len);
+    }
+
+    fn packOutputs(res: *mlx.mlx_vector_array, outs: []const Arr) void {
+        res.* = mlx.mlx_vector_array_new_data(outs.ptr, outs.len);
+    }
+
+    fn buildClosure(comptime cb: anytype, payload: ?*anyopaque, shapeless: bool) ?mlx.mlx_closure {
+        const raw = mlx.mlx_closure_new_func_payload(cb, payload, null);
+        var compiled = mlx.mlx_closure{ .ctx = null };
+        const rc = mlx.mlx_compile(&compiled, raw, shapeless);
+        _ = mlx.mlx_closure_free(raw);
+        if (rc == 0 and compiled.ctx != null) return compiled;
+        return null;
+    }
+
+    fn apply1(o: *Ops, closure: mlx.mlx_closure, inputs: []const Arr) !Arr {
+        const in_vec = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
+        defer _ = mlx.mlx_vector_array_free(in_vec);
+        var out_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(out_vec);
+        try mlx.check(mlx.mlx_closure_apply(&out_vec, closure, in_vec));
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_vector_array_get(&out, out_vec, 0));
+        return o.own(out);
+    }
+
+    fn applyN(o: *Ops, closure: mlx.mlx_closure, inputs: []const Arr, comptime n_out: usize) ![n_out]Arr {
+        const in_vec = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
+        defer _ = mlx.mlx_vector_array_free(in_vec);
+        var out_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(out_vec);
+        try mlx.check(mlx.mlx_closure_apply(&out_vec, closure, in_vec));
+        var outs: [n_out]Arr = undefined;
+        for (0..n_out) |i| {
+            var a = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(a);
+            try mlx.check(mlx.mlx_vector_array_get(&a, out_vec, i));
+            outs[i] = try o.own(a);
+        }
+        return outs;
+    }
+
+    fn rmsPreCb(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+        const entry: *const RmsPreEntry = @ptrCast(@alignCast(payload.?));
+        const s = mlx.gpuStream();
+        defer _ = mlx.mlx_stream_free(s);
+        var o = Ops{ .s = s };
+        defer o.deinit();
+        const x = unpackInput(&o, input, 0) catch return -1;
+        const gamma = unpackInput(&o, input, 1) catch return -1;
+        const pre = unpackInput(&o, input, 2) catch return -1;
+        const y = o.binary(.mul, x, pre) catch return -1;
+        const out = o.rms(y, gamma, entry.eps) catch return -1;
+        packOutput1(res, out);
+        return 0;
+    }
+
+    fn getRmsPre(eps: f32) ?mlx.mlx_closure {
+        const bits: u32 = @bitCast(eps);
+        lock();
+        defer unlock();
+        for (&rms_pre_entries) |*e| {
+            if (e.used and e.eps_bits == bits) return e.closure;
+        }
+        for (&rms_pre_entries) |*e| {
+            if (!e.used) {
+                e.eps = eps;
+                e.eps_bits = bits;
+                e.used = true;
+                e.closure = buildClosure(&rmsPreCb, @ptrCast(e), true);
+                return e.closure;
+            }
+        }
+        return null;
+    }
+
+    fn rmsCb(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+        const entry: *const RmsEntry = @ptrCast(@alignCast(payload.?));
+        const s = mlx.gpuStream();
+        defer _ = mlx.mlx_stream_free(s);
+        var o = Ops{ .s = s };
+        defer o.deinit();
+        const x = unpackInput(&o, input, 0) catch return -1;
+        const gamma = unpackInput(&o, input, 1) catch return -1;
+        const out = o.rms(x, gamma, entry.eps) catch return -1;
+        packOutput1(res, out);
+        return 0;
+    }
+
+    fn getRms(eps: f32) ?mlx.mlx_closure {
+        const bits: u32 = @bitCast(eps);
+        lock();
+        defer unlock();
+        for (&rms_entries) |*e| {
+            if (e.used and e.eps_bits == bits) return e.closure;
+        }
+        for (&rms_entries) |*e| {
+            if (!e.used) {
+                e.eps = eps;
+                e.eps_bits = bits;
+                e.used = true;
+                e.closure = buildClosure(&rmsCb, @ptrCast(e), true);
+                return e.closure;
+            }
+        }
+        return null;
+    }
+
+    /// k/v prep: entradas `k_conv` y `v_conv` `[T, kvhd]`; salidas `k_prep` y `v_prep` `[T, kvhd]`
+    /// (l2Clip de k y rms de v, con los reshapes `[T, kvh, hd]` dentro).
+    fn prepCb(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+        const e: *const PrepEntry = @ptrCast(@alignCast(payload.?));
+        const s = mlx.gpuStream();
+        defer _ = mlx.mlx_stream_free(s);
+        var o = Ops{ .s = s };
+        defer o.deinit();
+        const kc = unpackInput(&o, input, 0) catch return -1;
+        const vc = unpackInput(&o, input, 1) catch return -1;
+        const shape3 = [_]c_int{ mlx.getShape(kc)[0], e.kvh, e.hd };
+        const k3 = o.reshape(kc, &shape3) catch return -1;
+        const clipped = prim.l2Clip(&o, k3, null, e.threshold, null) catch return -1;
+        const k_prep = o.reshape(clipped, &.{ shape3[0], e.kvh * e.hd }) catch return -1;
+        const v3 = o.reshape(vc, &shape3) catch return -1;
+        const vn = o.rms(v3, .{}, e.eps) catch return -1;
+        const v_prep = o.reshape(vn, &.{ shape3[0], e.kvh * e.hd }) catch return -1;
+        const outs = [_]Arr{ k_prep, v_prep };
+        packOutputs(res, &outs);
+        return 0;
+    }
+
+    fn getPrep(threshold: f32, eps: f32, kvh: c_int, hd: c_int) ?mlx.mlx_closure {
+        const tb: u32 = @bitCast(threshold);
+        const eb: u32 = @bitCast(eps);
+        lock();
+        defer unlock();
+        for (&prep_entries) |*e| {
+            if (e.used and e.threshold_bits == tb and e.eps_bits == eb and e.kvh == kvh and e.hd == hd) return e.closure;
+        }
+        for (&prep_entries) |*e| {
+            if (!e.used) {
+                e.threshold = threshold;
+                e.threshold_bits = tb;
+                e.eps = eps;
+                e.eps_bits = eb;
+                e.kvh = kvh;
+                e.hd = hd;
+                e.used = true;
+                e.closure = buildClosure(&prepCb, @ptrCast(e), false);
+                return e.closure;
+            }
+        }
+        return null;
+    }
+
+    fn mixRmsCb(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+        const entry: *const MixRmsEntry = @ptrCast(@alignCast(payload.?));
+        const s = mlx.gpuStream();
+        defer _ = mlx.mlx_stream_free(s);
+        var o = Ops{ .s = s };
+        defer o.deinit();
+        const dest = unpackInput(&o, input, 0) catch return -1;
+        const msg = unpackInput(&o, input, 1) catch return -1;
+        const cd = unpackInput(&o, input, 2) catch return -1;
+        const cg = unpackInput(&o, input, 3) catch return -1;
+        const cf = unpackInput(&o, input, 4) catch return -1;
+        const gamma = unpackInput(&o, input, 5) catch return -1;
+        const m_c: c_int = @intCast(entry.m);
+        const m_end = m_c + 1;
+        const cd_sh = mlx.getShape(cd);
+        const cg_sh = mlx.getShape(cg);
+        const down_w = o.reshape(o.slice(cd, 0, m_c, m_end) catch return -1, &.{ cd_sh[1], cd_sh[2] }) catch return -1;
+        const gain_w = o.reshape(o.slice(cg, 0, m_c, m_end) catch return -1, &.{ cg_sh[1], cg_sh[2] }) catch return -1;
+        const forget_w = o.reshape(o.slice(cf, 0, m_c, m_end) catch return -1, &.{ cg_sh[1], cg_sh[2] }) catch return -1;
+        const dest_n = o.rms(dest, .{}, 1e-6) catch return -1;
+        const msg_n = o.rms(msg, .{}, 1e-6) catch return -1;
+        const both = o.concat(&.{ dest_n, msg_n }, 1) catch return -1;
+        const st = linear(&o, both, down_w) catch return -1;
+        const forget = raw1(&o, mlx.mlx_tanh, linear(&o, st, forget_w) catch return -1) catch return -1;
+        const gain = raw1(&o, mlx.mlx_tanh, linear(&o, st, gain_w) catch return -1) catch return -1;
+        const one = o.scalar(1.0, .float32) catch return -1;
+        const neg_one = o.scalar(-1.0, .float32) catch return -1;
+        const keep = o.binary(.add, one, o.binary(.mul, neg_one, forget) catch return -1) catch return -1;
+        const mixed = o.binary(
+            .add,
+            o.binary(.mul, keep, dest) catch return -1,
+            o.binary(.mul, gain, msg) catch return -1,
+        ) catch return -1;
+        const scaled = if (entry.has_pre) blk: {
+            const pre = unpackInput(&o, input, 6) catch return -1;
+            break :blk o.binary(.mul, mixed, pre) catch return -1;
+        } else mixed;
+        const out = o.rms(scaled, gamma, entry.eps) catch return -1;
+        packOutput1(res, out);
+        return 0;
+    }
+
+    fn getMixRms(eps: f32, has_pre: bool, m: usize) ?mlx.mlx_closure {
+        const bits: u32 = @bitCast(eps);
+        lock();
+        defer unlock();
+        for (&mix_rms_entries) |*e| {
+            if (e.used and e.eps_bits == bits and e.has_pre == has_pre and e.m == m) return e.closure;
+        }
+        for (&mix_rms_entries) |*e| {
+            if (!e.used) {
+                e.eps = eps;
+                e.eps_bits = bits;
+                e.has_pre = has_pre;
+                e.m = m;
+                e.used = true;
+                e.closure = buildClosure(&mixRmsCb, @ptrCast(e), false);
+                return e.closure;
+            }
+        }
+        return null;
+    }
+
+    fn add3Cb(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, _: ?*anyopaque) callconv(.c) c_int {
+        const s = mlx.gpuStream();
+        defer _ = mlx.mlx_stream_free(s);
+        var o = Ops{ .s = s };
+        defer o.deinit();
+        const a = unpackInput(&o, input, 0) catch return -1;
+        const b = unpackInput(&o, input, 1) catch return -1;
+        const c = unpackInput(&o, input, 2) catch return -1;
+        const sum = o.binary(.add, b, c) catch return -1;
+        const out = o.binary(.add, a, sum) catch return -1;
+        packOutput1(res, out);
+        return 0;
+    }
+
+    fn getAdd3() ?mlx.mlx_closure {
+        lock();
+        defer unlock();
+        if (!add3_ready) {
+            add3_ready = true;
+            add3_closure = buildClosure(&add3Cb, null, true);
+        }
+        return add3_closure;
+    }
+
+    /// kvqr + partición: entradas `streams[0..n]` y `kvqr`; salidas k, v, q, r, gate, sinks.
+    fn kvqrCb(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+        const e: *const KvqrEntry = @ptrCast(@alignCast(payload.?));
+        const s = mlx.gpuStream();
+        defer _ = mlx.mlx_stream_free(s);
+        var o = Ops{ .s = s };
+        defer o.deinit();
+        const widx: usize = if (e.n_streams == 1) 1 else 3;
+        const kvqr = unpackInput(&o, input, widx) catch return -1;
+        var outs: [6]Arr = undefined;
+        if (e.n_streams == 1) {
+            const x = unpackInput(&o, input, 0) catch return -1;
+            const pq = linear(&o, x, kvqr) catch return -1;
+            const kvhd = e.kvhd;
+            outs[0] = o.slice(pq, 1, 0, kvhd) catch return -1;
+            outs[1] = o.slice(pq, 1, kvhd, 2 * kvhd) catch return -1;
+            const qb: c_int = 2 * kvhd;
+            outs[2] = o.slice(pq, 1, qb, qb + e.qdim) catch return -1;
+            outs[3] = o.slice(pq, 1, qb + e.qdim, qb + e.qdim + e.rdim) catch return -1;
+            outs[4] = o.slice(pq, 1, qb + e.qdim + e.rdim, qb + 2 * e.qdim + e.rdim) catch return -1;
+            outs[5] = o.slice(pq, 1, qb + 2 * e.qdim + e.rdim, qb + 2 * e.qdim + e.rdim + e.heads) catch return -1;
+        } else {
+            const sq = unpackInput(&o, input, 0) catch return -1;
+            const sk = unpackInput(&o, input, 1) catch return -1;
+            const sv = unpackInput(&o, input, 2) catch return -1;
+            const kvhd = e.kvhd;
+            const wk = o.slice(kvqr, 0, 0, kvhd) catch return -1;
+            const wv = o.slice(kvqr, 0, kvhd, 2 * kvhd) catch return -1;
+            const wq = o.slice(kvqr, 0, 2 * kvhd, 2 * kvhd + e.qdim + e.rdim + e.qdim + e.heads) catch return -1;
+            outs[0] = linear(&o, sk, wk) catch return -1;
+            outs[1] = linear(&o, sv, wv) catch return -1;
+            const pq = linear(&o, sq, wq) catch return -1;
+            outs[2] = o.slice(pq, 1, 0, e.qdim) catch return -1;
+            outs[3] = o.slice(pq, 1, e.qdim, e.qdim + e.rdim) catch return -1;
+            outs[4] = o.slice(pq, 1, e.qdim + e.rdim, 2 * e.qdim + e.rdim) catch return -1;
+            outs[5] = o.slice(pq, 1, 2 * e.qdim + e.rdim, 2 * e.qdim + e.rdim + e.heads) catch return -1;
+        }
+        packOutputs(res, &outs);
+        return 0;
+    }
+
+    fn getKvqr(n_streams: usize, kvhd: c_int, qdim: c_int, rdim: c_int, heads: c_int) ?mlx.mlx_closure {
+        lock();
+        defer unlock();
+        for (&kvqr_entries) |*e| {
+            if (e.used and e.n_streams == n_streams and e.kvhd == kvhd and e.qdim == qdim and e.rdim == rdim and e.heads == heads) return e.closure;
+        }
+        for (&kvqr_entries) |*e| {
+            if (!e.used) {
+                e.n_streams = n_streams;
+                e.kvhd = kvhd;
+                e.qdim = qdim;
+                e.rdim = rdim;
+                e.heads = heads;
+                e.used = true;
+                e.closure = buildClosure(&kvqrCb, @ptrCast(e), false);
+                return e.closure;
+            }
+        }
+        return null;
+    }
+
+    /// depthAttend: entradas `n_src` fuentes, `(addend)` y la query; una salida.
+    fn depthCb(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+        const e: *const DepthEntry = @ptrCast(@alignCast(payload.?));
+        const s = mlx.gpuStream();
+        defer _ = mlx.mlx_stream_free(s);
+        var o = Ops{ .s = s };
+        defer o.deinit();
+        var srcs: [16]Arr = undefined;
+        for (0..e.n_src) |i| {
+            srcs[i] = unpackInput(&o, input, i) catch return -1;
+        }
+        var idx: usize = e.n_src;
+        const addend: ?Arr = if (e.has_addend) blk: {
+            const a = unpackInput(&o, input, idx) catch return -1;
+            idx += 1;
+            break :blk a;
+        } else null;
+        const query = unpackInput(&o, input, idx) catch return -1;
+        const out = prim.depthAttend(&o, srcs[0..e.n_src], addend, query, e.normalize) catch return -1;
+        packOutput1(res, out);
+        return 0;
+    }
+
+    fn getDepth(n_src: usize, has_addend: bool, normalize: bool, hidden: c_int) ?mlx.mlx_closure {
+        if (n_src == 0 or n_src > 14) return null;
+        lock();
+        defer unlock();
+        for (&depth_entries) |*e| {
+            if (e.used and e.n_src == n_src and e.has_addend == has_addend and e.normalize == normalize and e.hidden == hidden) return e.closure;
+        }
+        for (&depth_entries) |*e| {
+            if (!e.used) {
+                e.n_src = n_src;
+                e.has_addend = has_addend;
+                e.normalize = normalize;
+                e.hidden = hidden;
+                e.used = true;
+                e.closure = buildClosure(&depthCb, @ptrCast(e), false);
+                return e.closure;
+            }
+        }
+        return null;
+    }
+
+    fn logitSoftcapCb(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+        const entry: *const LogitEntry = @ptrCast(@alignCast(payload.?));
+        const s = mlx.gpuStream();
+        defer _ = mlx.mlx_stream_free(s);
+        var o = Ops{ .s = s };
+        defer o.deinit();
+        const raw = unpackInput(&o, input, 0) catch return -1;
+        const c = entry.c;
+        const scaled = o.binary(.mul, raw, o.scalar(1.0 / c, .float32) catch return -1) catch return -1;
+        const th = raw1(&o, mlx.mlx_tanh, scaled) catch return -1;
+        const capped = o.binary(.mul, o.scalar(c, .float32) catch return -1, th) catch return -1;
+        const out = if (entry.unpadded_vocab >= entry.vocab)
+            capped
+        else blk: {
+            const valid = o.slice(capped, 1, 0, ci(entry.unpadded_vocab)) catch return -1;
+            const neg = o.scalar(-std.math.inf(f32), .float32) catch return -1;
+            const pad = o.broadcast(neg, &.{ 1, ci(entry.vocab - entry.unpadded_vocab) }) catch return -1;
+            break :blk o.concat(&.{ valid, pad }, 1) catch return -1;
+        };
+        packOutput1(res, out);
+        return 0;
+    }
+
+    fn getLogitSoftcap(c: f32, unpadded_vocab: usize, vocab: usize) ?mlx.mlx_closure {
+        const bits: u32 = @bitCast(c);
+        lock();
+        defer unlock();
+        for (&logit_entries) |*e| {
+            if (e.used and e.c_bits == bits and e.unpadded_vocab == unpadded_vocab and e.vocab == vocab) return e.closure;
+        }
+        for (&logit_entries) |*e| {
+            if (!e.used) {
+                e.c = c;
+                e.c_bits = bits;
+                e.unpadded_vocab = unpadded_vocab;
+                e.vocab = vocab;
+                e.used = true;
+                e.closure = buildClosure(&logitSoftcapCb, @ptrCast(e), false);
+                return e.closure;
+            }
+        }
+        return null;
+    }
+};
+
+/// RMSNorm con pre_weight opcional (`y = x * pre` si `pre != null`) y gamma.
+fn rmsPre(o: *Ops, x: Arr, gamma: Arr, pre: ?Arr, eps: f32, compile: bool) !Arr {
+    if (pre) |p| {
+        if (compile) {
+            if (DecodeCompile.getRmsPre(eps)) |cl| {
+                return DecodeCompile.apply1(o, cl, &.{ x, gamma, p });
+            }
+        }
+        return o.rms(try o.binary(.mul, x, p), gamma, eps);
+    }
+    if (compile) {
+        if (DecodeCompile.getRms(eps)) |cl| {
+            return DecodeCompile.apply1(o, cl, &.{ x, gamma });
+        }
+    }
+    return o.rms(x, gamma, eps);
+}
+
+/// Mezcla un mensaje del `LoopMessageBank` en un flujo destino (idéntico a `ref_model.mixMessage`)
+/// y aplica el RMSNorm (+ pre_affine opcional) siguiente en un solo tramo compilado en decode:
 ///   1. `msg = depthAttend(bank, null, query, normalize_values=true)`
 ///   2. `both = [plainNorm(dest), plainNorm(msg)]` (RMSNorm sin gamma, eps = 1e-6)
 ///   3. `st = down_w · both`, `forget = tanh(forget_w · st)`, `gain = tanh(gain_w · st)`
-///   4. `out = (1 - forget) * dest + gain * msg`
-fn mixMessage(o: *Ops, bank: []const Arr, query: Arr, dest: Arr, down_w: Arr, gain_w: Arr, forget_w: Arr) !Arr {
-    const msg = try prim.depthAttend(o, bank, null, query, true);
+///   4. `out = rmsPre((1 - forget) * dest + gain * msg, gamma, pre, eps)`
+fn mixMessageRmsPre(
+    o: *Ops,
+    bank: []const Arr,
+    query: Arr,
+    dest: Arr,
+    cd: Arr,
+    cg: Arr,
+    cf: Arr,
+    m: usize,
+    gamma: Arr,
+    pre: ?Arr,
+    eps: f32,
+    compile: bool,
+) !Arr {
+    const msg = try depthAttendC(o, compile, bank, null, query, true, @intCast(mlx.getShape(query)[0]));
+    if (compile) {
+        if (DecodeCompile.getMixRms(eps, pre != null, m)) |cl| {
+            if (pre) |p| {
+                return DecodeCompile.apply1(o, cl, &.{ dest, msg, cd, cg, cf, gamma, p });
+            }
+            return DecodeCompile.apply1(o, cl, &.{ dest, msg, cd, cg, cf, gamma });
+        }
+    }
+    const down_w = try slice3d0(o, cd, m, mlx.getShape(cd)[1], mlx.getShape(cd)[2]);
+    const gain_w = try slice3d0(o, cg, m, mlx.getShape(cg)[1], mlx.getShape(cg)[2]);
+    const forget_w = try slice3d0(o, cf, m, mlx.getShape(cf)[1], mlx.getShape(cf)[2]);
     const dest_n = try o.rms(dest, .{}, 1e-6);
     const msg_n = try o.rms(msg, .{}, 1e-6);
     const both = try o.concat(&.{ dest_n, msg_n }, 1);
@@ -260,7 +806,8 @@ fn mixMessage(o: *Ops, bank: []const Arr, query: Arr, dest: Arr, down_w: Arr, ga
     const one = try o.scalar(1.0, .float32);
     const neg_one = try o.scalar(-1.0, .float32);
     const keep = try o.binary(.add, one, try o.binary(.mul, neg_one, forget));
-    return o.binary(.add, try o.binary(.mul, keep, dest), try o.binary(.mul, gain, msg));
+    const mixed = try o.binary(.add, try o.binary(.mul, keep, dest), try o.binary(.mul, gain, msg));
+    return rmsPre(o, mixed, gamma, pre, eps, compile);
 }
 
 /// Decodificación incremental: por visita (`cfg.numVisits()`), la historia k/v YA convolucionada en un buffer preasignado
@@ -566,9 +1113,14 @@ fn attnLayer(cfg: Config, l: usize) ref_attn.Layer {
 /// `>= unpadded_vocab`) armada en GPU: se recorta el rango válido y se concatena con un pad
 /// `-inf` casteado/broadcasteado, sin alojar ni subir `cfg.vocab` floats desde el host. El
 /// resultado es un handle propio del `Ops`: lo libera su `deinit`.
-fn logitHead(o: *Ops, cfg: Config, gw: GpuWeights, hidden: Arr) !Arr {
+fn logitHead(o: *Ops, cfg: Config, gw: GpuWeights, hidden: Arr, compile: bool) !Arr {
     const c = cfg.logit_softcap;
     const raw = try linear(o, hidden, gw.lm_head);
+    if (compile) {
+        if (DecodeCompile.getLogitSoftcap(c, cfg.unpadded_vocab, cfg.vocab)) |cl| {
+            return DecodeCompile.apply1(o, cl, &.{raw});
+        }
+    }
     const capped = try o.binary(.mul, try o.scalar(c, .float32), try raw1(o, mlx.mlx_tanh, try o.binary(.mul, raw, try o.scalar(1.0 / c, .float32))));
     if (cfg.unpadded_vocab >= cfg.vocab) return capped;
     const t = mlx.getShape(capped)[0];
@@ -590,6 +1142,7 @@ const StepCtx = struct {
     base: usize,
     total: usize,
     T: c_int,
+    compile: bool,
     cap: ?Cap = null,
 };
 
@@ -662,7 +1215,7 @@ fn runLayer(
             srcs.clearRetainingCapacity();
             try srcs.appendSlice(allocator, blocks.items);
             try srcs.append(allocator, partial.*);
-            streams[i] = try prim.depthAttend(&lo, srcs.items, null, try row(&lo, gw.attn_queries, (l - 1) * 3 + i, H), cfg.normalize_values);
+            streams[i] = try depthAttendC(&lo, ctx.compile, srcs.items, null, try row(&lo, gw.attn_queries, (l - 1) * 3 + i, H), cfg.normalize_values, H);
         }
     }
     var n_streams: usize = raw_n;
@@ -670,7 +1223,6 @@ fn runLayer(
         // Pasadas > 0: mezcla un mensaje distinto en Q, K y V (una capa local parte su flujo en 3).
         const lc = cfg.loop_config.?;
         const c = l - @as(usize, lc.core_start);
-        const rank = ci(lc.gate_rank);
         const lq = try need(gw.loop_queries);
         const lkvq = try need(gw.loop_kv_queries);
         const queries = [3]Arr{
@@ -681,25 +1233,29 @@ fn runLayer(
         const cd = try need(optLayer(gw.ctrl_down, l));
         const cg = try need(optLayer(gw.ctrl_gain, l));
         const cf = try need(optLayer(gw.ctrl_forget, l));
+        const norms = if (is_local)
+            [3]Arr{ try need(gw.attn_norm[l]), try need(gw.attn_norm[l]), try need(gw.attn_norm[l]) }
+        else
+            [3]Arr{ try need(gw.q_input_norm[l]), try need(gw.k_input_norm[l]), try need(gw.v_input_norm[l]) };
+        const pres = if (is_local)
+            [3]?Arr{ optLayer(gw.attn_norm_pre, l), optLayer(gw.attn_norm_pre, l), optLayer(gw.attn_norm_pre, l) }
+        else
+            [3]?Arr{ optLayer(gw.q_input_norm_pre, l), optLayer(gw.k_input_norm_pre, l), optLayer(gw.v_input_norm_pre, l) };
         var mixed: [3]Arr = undefined;
         for (0..3) |m| {
             const dest = if (is_local) streams[0] else streams[m];
-            const dw = try slice3d0(&lo, cd, m, rank, 2 * H);
-            const gwm = try slice3d0(&lo, cg, m, H, rank);
-            const fwm = try slice3d0(&lo, cf, m, H, rank);
-            mixed[m] = try mixMessage(&lo, msg_bank, queries[m], dest, dw, gwm, fwm);
+            mixed[m] = try mixMessageRmsPre(&lo, msg_bank, queries[m], dest, cd, cg, cf, m, norms[m], pres[m], eps, ctx.compile);
         }
         streams = mixed;
         n_streams = 3;
-    }
-    if (is_local) {
+    } else if (is_local) {
         const norm = try need(gw.attn_norm[l]);
         const pre = optLayer(gw.attn_norm_pre, l);
-        for (0..n_streams) |i| streams[i] = try rmsPre(&lo, streams[i], norm, pre, eps);
+        for (0..n_streams) |i| streams[i] = try rmsPre(&lo, streams[i], norm, pre, eps, ctx.compile);
     } else {
-        streams[0] = try rmsPre(&lo, streams[0], try need(gw.q_input_norm[l]), optLayer(gw.q_input_norm_pre, l), eps);
-        streams[1] = try rmsPre(&lo, streams[1], try need(gw.k_input_norm[l]), optLayer(gw.k_input_norm_pre, l), eps);
-        streams[2] = try rmsPre(&lo, streams[2], try need(gw.v_input_norm[l]), optLayer(gw.v_input_norm_pre, l), eps);
+        streams[0] = try rmsPre(&lo, streams[0], try need(gw.q_input_norm[l]), optLayer(gw.q_input_norm_pre, l), eps, ctx.compile);
+        streams[1] = try rmsPre(&lo, streams[1], try need(gw.k_input_norm[l]), optLayer(gw.k_input_norm_pre, l), eps, ctx.compile);
+        streams[2] = try rmsPre(&lo, streams[2], try need(gw.v_input_norm[l]), optLayer(gw.v_input_norm_pre, l), eps, ctx.compile);
     }
     if (real.profile.on and real.profile.active) {
         for (0..n_streams) |i| try mlx.check(mlx.mlx_array_eval(streams[i]));
@@ -712,20 +1268,42 @@ fn runLayer(
     var kc: Arr = undefined;
     var vc: Arr = undefined;
     var pq: Arr = undefined;
-    if (n_streams == 1) {
-        pq = try linear(&lo, streams[0], kvqr);
-        kc = try lo.slice(pq, 1, 0, kvhd);
-        vc = try lo.slice(pq, 1, kvhd, 2 * kvhd);
-    } else {
-        kc = try linear(&lo, streams[1], try lo.slice(kvqr, 0, 0, kvhd));
-        vc = try linear(&lo, streams[2], try lo.slice(kvqr, 0, kvhd, 2 * kvhd));
-        pq = try linear(&lo, streams[0], try lo.slice(kvqr, 0, 2 * kvhd, split_sum));
+    var q: Arr = undefined;
+    var r: Arr = undefined;
+    var gate: Arr = undefined;
+    var sinks: Arr = undefined;
+    var compiled = false;
+    if (ctx.compile) {
+        if (DecodeCompile.getKvqr(n_streams, kvhd, qdim, rdim, ci(cfg.heads))) |cl| {
+            const outs = if (n_streams == 1)
+                try DecodeCompile.applyN(&lo, cl, (&[_]Arr{ streams[0], kvqr })[0..2], 6)
+            else
+                try DecodeCompile.applyN(&lo, cl, (&[_]Arr{ streams[0], streams[1], streams[2], kvqr })[0..4], 6);
+            kc = outs[0];
+            vc = outs[1];
+            q = outs[2];
+            r = outs[3];
+            gate = outs[4];
+            sinks = outs[5];
+            compiled = true;
+        }
     }
-    const qb: c_int = if (n_streams == 1) 2 * kvhd else 0;
-    const q = try lo.slice(pq, 1, qb, qb + qdim);
-    const r = try lo.slice(pq, 1, qb + qdim, qb + qdim + rdim);
-    const gate = try lo.slice(pq, 1, qb + qdim + rdim, qb + qdim + rdim + qdim);
-    const sinks = try lo.slice(pq, 1, qb + 2 * qdim + rdim, qb + 2 * qdim + rdim + ci(cfg.heads));
+    if (!compiled) {
+        if (n_streams == 1) {
+            pq = try linear(&lo, streams[0], kvqr);
+            kc = try lo.slice(pq, 1, 0, kvhd);
+            vc = try lo.slice(pq, 1, kvhd, 2 * kvhd);
+        } else {
+            kc = try linear(&lo, streams[1], try lo.slice(kvqr, 0, 0, kvhd));
+            vc = try linear(&lo, streams[2], try lo.slice(kvqr, 0, kvhd, 2 * kvhd));
+            pq = try linear(&lo, streams[0], try lo.slice(kvqr, 0, 2 * kvhd, split_sum));
+        }
+        const qb: c_int = if (n_streams == 1) 2 * kvhd else 0;
+        q = try lo.slice(pq, 1, qb, qb + qdim);
+        r = try lo.slice(pq, 1, qb + qdim, qb + qdim + rdim);
+        gate = try lo.slice(pq, 1, qb + qdim + rdim, qb + qdim + rdim + qdim);
+        sinks = try lo.slice(pq, 1, qb + 2 * qdim + rdim, qb + 2 * qdim + rdim + ci(cfg.heads));
+    }
 
     // k/v convs con la cola guardada de esta visita como `prev`; la cola nueva vive en `state`.
     var k_conv: Arr = undefined;
@@ -756,8 +1334,21 @@ fn runLayer(
     // no recalcula l2Clip(k)/rms(v) sobre toda la historia en cada paso de decode).
     const kvh = ci(cfg.kv_heads);
     const hd = ci(cfg.head_dim);
-    const k_prep = try lo.reshape(try prim.l2Clip(&lo, try lo.reshape(k_conv, &.{ T, kvh, hd }), null, cfg.qk_l2_threshold, null), &.{ T, kvhd });
-    const v_prep = try lo.reshape(try lo.rms(try lo.reshape(v_conv, &.{ T, kvh, hd }), .{}, eps), &.{ T, kvhd });
+    var k_prep: Arr = undefined;
+    var v_prep: Arr = undefined;
+    var prep_done = false;
+    if (ctx.compile) {
+        if (DecodeCompile.getPrep(cfg.qk_l2_threshold, eps, kvh, hd)) |cl| {
+            const outs = try DecodeCompile.applyN(&lo, cl, &.{ k_conv, v_conv }, 2);
+            k_prep = outs[0];
+            v_prep = outs[1];
+            prep_done = true;
+        }
+    }
+    if (!prep_done) {
+        k_prep = try lo.reshape(try prim.l2Clip(&lo, try lo.reshape(k_conv, &.{ T, kvh, hd }), null, cfg.qk_l2_threshold, null), &.{ T, kvhd });
+        v_prep = try lo.reshape(try lo.rms(try lo.reshape(v_conv, &.{ T, kvh, hd }), .{}, eps), &.{ T, kvhd });
+    }
     try appendHistCap(&lo, &state.k_hist[visit], &state.k_len[visit], k_prep);
     try appendHistCap(&lo, &state.v_hist[visit], &state.v_len[visit], v_prep);
     // La historia vive en el buffer `[cap, kvhd]`; las capas locales solo ven la ventana que
@@ -783,18 +1374,13 @@ fn runLayer(
     try srcs.appendSlice(allocator, blocks.items);
     try srcs.append(allocator, partial.*);
     if (boundary) try srcs.append(allocator, attention);
-    var mlp_raw = try prim.depthAttend(&lo, srcs.items, if (boundary) null else attention, try row(&lo, gw.mlp_queries, l, H), cfg.normalize_values);
-    if (bank) |msg_bank| {
+    const mlp_raw = try depthAttendC(&lo, ctx.compile, srcs.items, if (boundary) null else attention, try row(&lo, gw.mlp_queries, l, H), cfg.normalize_values, H);
+    const mlp_in = if (bank) |msg_bank| blk: {
         const lc = cfg.loop_config.?;
         const c = l - @as(usize, lc.core_start);
-        const rank = ci(lc.gate_rank);
         const q_mlp = try row(&lo, try need(gw.loop_queries), 2 * c + 1, H);
-        const dw = try slice3d0(&lo, try need(optLayer(gw.ctrl_down, l)), 3, rank, 2 * H);
-        const gwm = try slice3d0(&lo, try need(optLayer(gw.ctrl_gain, l)), 3, H, rank);
-        const fwm = try slice3d0(&lo, try need(optLayer(gw.ctrl_forget, l)), 3, H, rank);
-        mlp_raw = try mixMessage(&lo, msg_bank, q_mlp, mlp_raw, dw, gwm, fwm);
-    }
-    const mlp_in = try rmsPre(&lo, mlp_raw, try need(gw.mlp_norm[l]), optLayer(gw.mlp_norm_pre, l), eps);
+        break :blk try mixMessageRmsPre(&lo, msg_bank, q_mlp, mlp_raw, try need(optLayer(gw.ctrl_down, l)), try need(optLayer(gw.ctrl_gain, l)), try need(optLayer(gw.ctrl_forget, l)), 3, try need(gw.mlp_norm[l]), optLayer(gw.mlp_norm_pre, l), eps, ctx.compile);
+    } else try rmsPre(&lo, mlp_raw, try need(gw.mlp_norm[l]), optLayer(gw.mlp_norm_pre, l), eps, ctx.compile);
     // Sincroniza wo/attn_sconv + mlp depthAttend/norm ANTES de la fase 3, para que su GPU no
     // se cobre en el route: el `gap` de `moeStq` los pasa al `resto`.
     if (real.profile.on and real.profile.active) try mlx.check(mlx.mlx_array_eval(mlp_in));
@@ -808,11 +1394,20 @@ fn runLayer(
     const mlp_out = mco.out;
 
     // finalize_layer.
-    const sum = try lo.binary(.add, attention, mlp_out);
     if (boundary) {
+        const sum = try lo.binary(.add, attention, mlp_out);
         try blocks.append(allocator, partial.*);
         partial.* = try ctx.so.own(try Ops.share(sum));
+    } else if (ctx.compile) {
+        if (DecodeCompile.getAdd3()) |cl| {
+            const next = try DecodeCompile.apply1(&lo, cl, &.{ partial.*, attention, mlp_out });
+            partial.* = try ctx.so.own(try Ops.share(next));
+        } else {
+            const sum = try lo.binary(.add, attention, mlp_out);
+            partial.* = try ctx.so.own(try Ops.share(try lo.binary(.add, partial.*, sum)));
+        }
     } else {
+        const sum = try lo.binary(.add, attention, mlp_out);
         partial.* = try ctx.so.own(try Ops.share(try lo.binary(.add, partial.*, sum)));
     }
     // Igual arriba: el mlp_sconv + finalize de esta capa se fuerzan aquí para que el `gap` del
@@ -884,6 +1479,7 @@ fn stepImpl(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
     var srcs: std.ArrayList(Arr) = .empty;
     defer srcs.deinit(allocator);
 
+    const compile = T == 1 and compileEnabled();
     const ctx = StepCtx{
         .so = &so,
         .allocator = allocator,
@@ -896,6 +1492,7 @@ fn stepImpl(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
         .base = base,
         .total = total,
         .T = T,
+        .compile = compile,
         .cap = cap,
     };
 
@@ -932,9 +1529,9 @@ fn stepImpl(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
     srcs.clearRetainingCapacity();
     try srcs.appendSlice(allocator, blocks.items);
     try srcs.append(allocator, partial);
-    const hidden = try rmsPre(&so, try prim.depthAttend(&so, srcs.items, null, gw.output_query, cfg.normalize_values), gw.final_norm, gw.final_norm_pre, eps);
+    const hidden = try rmsPre(&so, try depthAttendC(&so, compile, srcs.items, null, gw.output_query, cfg.normalize_values, ci(cfg.hidden)), gw.final_norm, gw.final_norm_pre, eps, compile);
     if (cap) |c| try captureVisit(c, cfg.numVisits(), hidden);
-    const logits = try logitHead(&so, cfg, gw, hidden);
+    const logits = try logitHead(&so, cfg, gw, hidden, compile);
     try real.profile.lap(6, logits); // fase 6: salida (output query, lm_head, softcap)
     if (taps) |t| {
         const parts = try allocator.alloc(Arr, cap_slots.len);
