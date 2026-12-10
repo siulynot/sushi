@@ -42,6 +42,7 @@ const AllowedFormat = struct {
 const allowed_formats = [_]AllowedFormat{
     .{ .codebook_text = "pair1", .codebook = .pair1, .window_bits = 16, .k = 2 },
     .{ .codebook_text = "spec1", .codebook = .spec1, .window_bits = 16, .k = 6 },
+    .{ .codebook_text = "spec1", .codebook = .spec1, .window_bits = 16, .k = 4 },
 };
 
 pub const PackFormat = struct {
